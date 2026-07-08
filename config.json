@@ -1,10 +1,10 @@
 {
   "access_db_path": "C:\\FactoryData\\pro.accdb",
   "access_db_password": "2214",
-  "table_name": "full_data",
+  "table_names": ["batchorder"],
   "id_column": "ID",
 
-  "date_column": "date_1",
+  "date_column": "Date_1",
   "start_date": "6/20/2026",
 
   "odoo_url": "https://dalbatest.odoo.com/api/full_data/import",

@@ -167,8 +167,15 @@ except Exception:
 def load_state():
     if os.path.exists(STATE_PATH):
         with open(STATE_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {"last_id": 0}
+            state = json.load(f)
+        if isinstance(state.get("last_id"), int):
+            # Upgrading from a single-table state file: keep the old
+            # checkpoint under the first configured table so it doesn't
+            # get resent, everything else starts fresh from 0.
+            first_table = CONFIG.get("table_names", [None])[0]
+            state["last_id"] = {first_table: state["last_id"]} if first_table else {}
+        return state
+    return {"last_id": {}}
 
 
 def save_state(state):
@@ -200,9 +207,8 @@ def json_safe(value):
     return value
 
 
-def fetch_new_rows(last_id):
+def fetch_new_rows(table_name, last_id):
     id_column = CONFIG.get("id_column", "ID")
-    table_name = CONFIG["table_name"]
     # Optional cutoff: only sync rows on/after this date. Leave the
     # config value empty ("") to sync everything regardless of date.
     start_date = CONFIG.get("start_date", "").strip()
@@ -231,7 +237,7 @@ def fetch_new_rows(last_id):
         rows = []
         for row in cursor.fetchall():
             rows.append({col: json_safe(val) for col, val in zip(columns, row)})
-        return rows, id_column
+        return rows
     finally:
         conn.close()
 
@@ -239,8 +245,12 @@ def fetch_new_rows(last_id):
 # ---------------------------------------------------------------------------
 # Push to Odoo
 # ---------------------------------------------------------------------------
-def push_batch_to_odoo(rows, id_column):
-    """Send a single batch of rows to Odoo and return the parsed response."""
+def push_batch_to_odoo(payload):
+    """Send a single batch (one or more tables) to Odoo and return the
+    parsed response. `payload` is shaped like:
+        {"batchorder": {"id_column": "ID", "records": [...]},
+         "agg1": {"id_column": "ID", "records": [...]}}
+    """
     url = CONFIG["odoo_url"]
     api_key = CONFIG.get("odoo_api_key", "")
     headers = {
@@ -250,7 +260,6 @@ def push_batch_to_odoo(rows, id_column):
         "Content-Type": "text/plain",
         "X-API-KEY": api_key,
     }
-    payload = {"id_column": id_column, "records": rows}
 
     session = requests.Session()
     session.mount("https://", TLS12Adapter())
@@ -280,25 +289,56 @@ def chunked(items, size):
         yield items[i:i + size]
 
 
+def build_rounds(table_rows, batch_size):
+    """Split each table's rows into batch_size-sized chunks, then pair
+    chunks up round by round so each round can be sent as a single
+    request covering every table that still has data left, e.g.
+    round 1: {"batchorder": [...200 rows], "agg1": [...50 rows]}
+    round 2: {"batchorder": [...73 rows]}   (agg1 already exhausted)
+    """
+    chunks_by_table = {
+        table: list(chunked(rows, batch_size))
+        for table, rows in table_rows.items() if rows
+    }
+    max_rounds = max((len(c) for c in chunks_by_table.values()), default=0)
+    return [
+        {table: c[i] for table, c in chunks_by_table.items() if i < len(c)}
+        for i in range(max_rounds)
+    ]
+
+
 def run_cycle():
     state = load_state()
-    last_id = state.get("last_id", 0)
+    last_ids = state.setdefault("last_id", {})
+    id_column = CONFIG.get("id_column", "ID")
+    table_names = CONFIG["table_names"]
 
-    rows, id_column = fetch_new_rows(last_id)
-    if not rows:
-        logger.info("No new rows since ID %s.", last_id)
+    table_rows = {}
+    total_rows = 0
+    for table_name in table_names:
+        rows = fetch_new_rows(table_name, last_ids.get(table_name, 0))
+        table_rows[table_name] = rows
+        total_rows += len(rows)
+
+    if total_rows == 0:
+        logger.info("No new rows since checkpoints %s.", last_ids)
         return
 
     batch_size = CONFIG.get("batch_size", 250)
+    rounds = build_rounds(table_rows, batch_size)
     logger.info(
-        "Found %d new row(s). Sending to Odoo in batches of %d...",
-        len(rows), batch_size,
+        "Found %d new row(s) across %d table(s). Sending to Odoo in %d batch(es)...",
+        total_rows, len(table_names), len(rounds),
     )
 
     sent_count = 0
-    for batch in chunked(rows, batch_size):
+    for round_chunks in rounds:
+        payload = {
+            table: {"id_column": id_column, "records": rows}
+            for table, rows in round_chunks.items()
+        }
         try:
-            result = push_batch_to_odoo(batch, id_column)
+            result = push_batch_to_odoo(payload)
         except Exception:
             logger.exception(
                 "Failed to push a batch to Odoo after %d row(s) sent successfully "
@@ -307,31 +347,31 @@ def run_cycle():
             )
             return
 
-        if result.get("status") != "ok" or "created_ids" not in result:
+        if result.get("status") != "ok":
             logger.error(
                 "Odoo response did not confirm success for a batch (response: %s) - "
                 "stopping here, will retry the remaining rows next cycle.", result,
             )
             return
 
-        batch_last_id = max(row[id_column] for row in batch)
-        save_state({"last_id": batch_last_id})
-        sent_count += len(batch)
+        for table, rows in round_chunks.items():
+            last_ids[table] = max(row[id_column] for row in rows)
+        save_state({"last_id": last_ids})
+
+        sent_count += sum(len(rows) for rows in round_chunks.values())
+        table_summary = ", ".join(f"{t}={last_ids[t]}" for t in round_chunks)
         logger.info(
-            "Batch OK - %d/%d rows sent so far this cycle. Checkpoint now at ID %s. "
-            "(%d created, %d already existed)",
-            sent_count, len(rows), batch_last_id,
-            len(result.get("created_ids", [])),
-            len(result.get("skipped_duplicate_ids", [])),
+            "Batch OK - %d/%d rows sent so far this cycle. Checkpoints now: %s.",
+            sent_count, total_rows, table_summary,
         )
 
-    logger.info("Cycle complete - all %d row(s) processed.", len(rows))
+    logger.info("Cycle complete - all %d row(s) processed.", total_rows)
 
 
 def main():
     interval = CONFIG.get("poll_interval_seconds", 60)
     logger.info("Sync agent started. Polling every %s seconds.", interval)
-    logger.info("Watching table '%s' in %s", CONFIG.get("table_name"), CONFIG.get("access_db_path"))
+    logger.info("Watching table(s) %s in %s", CONFIG.get("table_names"), CONFIG.get("access_db_path"))
     while RUNNING:
         try:
             run_cycle()
