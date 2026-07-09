@@ -162,6 +162,38 @@ except Exception:
 
 
 # ---------------------------------------------------------------------------
+# Which tables to watch
+# ---------------------------------------------------------------------------
+def get_table_names():
+    """Return the list of Access tables to sync.
+
+    Accepts either the new "table_names" (a list, or a single string) or
+    the legacy "table_name" (a single string) so an out-of-date
+    config.json next to the exe keeps working. Raises a clear error if
+    neither is present instead of a cryptic KeyError.
+    """
+    names = CONFIG.get("table_names")
+    if names is None:
+        names = CONFIG.get("table_name")
+    if names is None:
+        raise KeyError(
+            'config.json is missing "table_names". Add a list of tables, '
+            'e.g. "table_names": ["full_data", "agg1"]. Make sure you are '
+            "editing the config.json that sits in the SAME folder as "
+            "sync_agent.exe."
+        )
+    if isinstance(names, str):
+        names = [names]
+    names = [str(n).strip() for n in names if str(n).strip()]
+    if not names:
+        raise ValueError(
+            '"table_names" in config.json is empty - add at least one '
+            "table name."
+        )
+    return names
+
+
+# ---------------------------------------------------------------------------
 # State (remembers the last synced row so we never resend old data)
 # ---------------------------------------------------------------------------
 def load_state():
@@ -172,7 +204,7 @@ def load_state():
             # Upgrading from a single-table state file: keep the old
             # checkpoint under the first configured table so it doesn't
             # get resent, everything else starts fresh from 0.
-            first_table = CONFIG.get("table_names", [None])[0]
+            first_table = get_table_names()[0]
             state["last_id"] = {first_table: state["last_id"]} if first_table else {}
         return state
     return {"last_id": {}}
@@ -311,7 +343,7 @@ def run_cycle():
     state = load_state()
     last_ids = state.setdefault("last_id", {})
     id_column = CONFIG.get("id_column", "ID")
-    table_names = CONFIG["table_names"]
+    table_names = get_table_names()
 
     table_rows = {}
     total_rows = 0
@@ -371,7 +403,7 @@ def run_cycle():
 def main():
     interval = CONFIG.get("poll_interval_seconds", 60)
     logger.info("Sync agent started. Polling every %s seconds.", interval)
-    logger.info("Watching table(s) %s in %s", CONFIG.get("table_names"), CONFIG.get("access_db_path"))
+    logger.info("Watching table(s) %s in %s", get_table_names(), CONFIG.get("access_db_path"))
     while RUNNING:
         try:
             run_cycle()
