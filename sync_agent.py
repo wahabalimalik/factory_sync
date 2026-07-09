@@ -164,33 +164,51 @@ except Exception:
 # ---------------------------------------------------------------------------
 # Which tables to watch
 # ---------------------------------------------------------------------------
-def get_table_names():
-    """Return the list of Access tables to sync.
+def get_primary_table():
+    """The main table that drives the sync. New rows here (by ID, plus
+    the optional start_date cutoff) are what create Odoo records.
 
-    Accepts either the new "table_names" (a list, or a single string) or
-    the legacy "table_name" (a single string) so an out-of-date
-    config.json next to the exe keeps working. Raises a clear error if
-    neither is present instead of a cryptic KeyError.
+    Falls back to the legacy "table_names"/"table_name" keys so an
+    out-of-date config.json next to the exe keeps working.
     """
-    names = CONFIG.get("table_names")
-    if names is None:
-        names = CONFIG.get("table_name")
-    if names is None:
+    name = CONFIG.get("primary_table")
+    if not name:
+        legacy = CONFIG.get("table_names") or CONFIG.get("table_name")
+        if isinstance(legacy, str):
+            name = legacy
+        elif isinstance(legacy, (list, tuple)) and legacy:
+            name = legacy[0]
+    if not name:
         raise KeyError(
-            'config.json is missing "table_names". Add a list of tables, '
-            'e.g. "table_names": ["full_data", "agg1"]. Make sure you are '
-            "editing the config.json that sits in the SAME folder as "
-            "sync_agent.exe."
+            'config.json is missing "primary_table". Add it, e.g. '
+            '"primary_table": "full_data". Make sure you are editing the '
+            "config.json that sits in the SAME folder as sync_agent.exe."
         )
-    if isinstance(names, str):
-        names = [names]
-    names = [str(n).strip() for n in names if str(n).strip()]
-    if not names:
-        raise ValueError(
-            '"table_names" in config.json is empty - add at least one '
-            "table name."
-        )
-    return names
+    return str(name).strip()
+
+
+def get_secondary_tables():
+    """Extra tables whose matching row is merged into each primary row.
+
+    Falls back to everything after the first entry of the legacy
+    "table_names" list.
+    """
+    sec = CONFIG.get("secondary_tables")
+    if sec is None:
+        legacy = CONFIG.get("table_names")
+        if isinstance(legacy, (list, tuple)) and len(legacy) > 1:
+            sec = list(legacy[1:])
+        else:
+            sec = []
+    if isinstance(sec, str):
+        sec = [sec]
+    return [str(s).strip() for s in sec if str(s).strip()]
+
+
+def get_link_column():
+    """Column present in BOTH the primary and secondary tables, used to
+    match a secondary row to its primary row (e.g. "Order_no")."""
+    return str(CONFIG.get("link_column", "") or "").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -202,10 +220,9 @@ def load_state():
             state = json.load(f)
         if isinstance(state.get("last_id"), int):
             # Upgrading from a single-table state file: keep the old
-            # checkpoint under the first configured table so it doesn't
-            # get resent, everything else starts fresh from 0.
-            first_table = get_table_names()[0]
-            state["last_id"] = {first_table: state["last_id"]} if first_table else {}
+            # checkpoint under the primary table so it doesn't get resent.
+            primary_table = get_primary_table()
+            state["last_id"] = {primary_table: state["last_id"]} if primary_table else {}
         return state
     return {"last_id": {}}
 
@@ -239,49 +256,75 @@ def json_safe(value):
     return value
 
 
-def fetch_new_rows(table_name, last_id):
+def _rows_from_cursor(cursor):
+    columns = [col[0] for col in cursor.description]
+    return [
+        {col: json_safe(val) for col, val in zip(columns, row)}
+        for row in cursor.fetchall()
+    ]
+
+
+def fetch_new_primary_rows(cursor, table_name, last_id):
+    """New rows from the PRIMARY table: ID greater than the saved
+    checkpoint, optionally filtered by the start_date cutoff.
+    start_date only applies here, never to secondary tables."""
     id_column = CONFIG.get("id_column", "ID")
     # Optional cutoff: only sync rows on/after this date. Leave the
     # config value empty ("") to sync everything regardless of date.
     start_date = CONFIG.get("start_date", "").strip()
     date_column = CONFIG.get("date_column", "").strip()
 
-    conn = get_connection()
-    try:
-        cursor = conn.cursor()
+    where_clauses = [f"[{id_column}] > ?"]
+    params = [last_id]
 
-        where_clauses = [f"[{id_column}] > ?"]
-        params = [last_id]
+    if start_date and date_column:
+        # Access uses #...# as date literals, but passing the value
+        # as a bound parameter is safer and handles formatting for us.
+        where_clauses.append(f"[{date_column}] >= ?")
+        params.append(start_date)
 
-        if start_date and date_column:
-            # Access uses #...# as date literals, but passing the value
-            # as a bound parameter is safer and handles formatting for us.
-            where_clauses.append(f"[{date_column}] >= ?")
-            params.append(start_date)
+    where_sql = " AND ".join(where_clauses)
+    query = (
+        f"SELECT * FROM [{table_name}] "
+        f"WHERE {where_sql} ORDER BY [{id_column}] ASC"
+    )
+    cursor.execute(query, *params)
+    return _rows_from_cursor(cursor)
 
-        where_sql = " AND ".join(where_clauses)
-        query = (
-            f"SELECT * FROM [{table_name}] "
-            f"WHERE {where_sql} ORDER BY [{id_column}] ASC"
-        )
-        cursor.execute(query, *params)
-        columns = [col[0] for col in cursor.description]
-        rows = []
-        for row in cursor.fetchall():
-            rows.append({col: json_safe(val) for col, val in zip(columns, row)})
-        return rows
-    finally:
-        conn.close()
+
+def fetch_secondary_row(cursor, table_name, link_column, link_value):
+    """Return the single secondary row whose link column matches the
+    primary row's value, or None if there is no match. The start_date
+    cutoff is intentionally NOT applied - secondary rows are joined
+    purely by the link column."""
+    query = f"SELECT TOP 1 * FROM [{table_name}] WHERE [{link_column}] = ?"
+    cursor.execute(query, link_value)
+    rows = _rows_from_cursor(cursor)
+    return rows[0] if rows else None
+
+
+def merge_secondary_into_primary(primary_row, secondary_rows):
+    """Flat-merge secondary row columns into the primary row. The primary
+    always wins on any column-name collision (e.g. the ID or link
+    column), so its identity fields stay authoritative."""
+    merged = dict(primary_row)
+    for sec_row in secondary_rows:
+        if not sec_row:
+            continue
+        for key, value in sec_row.items():
+            if key not in merged:
+                merged[key] = value
+    return merged
 
 
 # ---------------------------------------------------------------------------
 # Push to Odoo
 # ---------------------------------------------------------------------------
 def push_batch_to_odoo(payload):
-    """Send a single batch (one or more tables) to Odoo and return the
-    parsed response. `payload` is shaped like:
-        {"batchorder": {"id_column": "ID", "records": [...]},
-         "agg1": {"id_column": "ID", "records": [...]}}
+    """Send a single batch to Odoo and return the parsed response.
+    `payload` is keyed by the primary table name, with each primary
+    record already enriched with its matched secondary columns:
+        {"full_data": {"id_column": "ID", "records": [ {merged row}, ...]}}
     """
     url = CONFIG["odoo_url"]
     api_key = CONFIG.get("odoo_api_key", "")
@@ -321,54 +364,80 @@ def chunked(items, size):
         yield items[i:i + size]
 
 
-def build_rounds(table_rows, batch_size):
-    """Split each table's rows into batch_size-sized chunks, then pair
-    chunks up round by round so each round can be sent as a single
-    request covering every table that still has data left, e.g.
-    round 1: {"batchorder": [...200 rows], "agg1": [...50 rows]}
-    round 2: {"batchorder": [...73 rows]}   (agg1 already exhausted)
-    """
-    chunks_by_table = {
-        table: list(chunked(rows, batch_size))
-        for table, rows in table_rows.items() if rows
-    }
-    max_rounds = max((len(c) for c in chunks_by_table.values()), default=0)
-    return [
-        {table: c[i] for table, c in chunks_by_table.items() if i < len(c)}
-        for i in range(max_rounds)
-    ]
+def enrich_primary_rows(cursor, primary_rows, secondary_tables, link_column):
+    """For each primary row, look up the matching row in every secondary
+    table (by link_column) and flat-merge it in. Returns a new list of
+    enriched rows."""
+    enriched = []
+    for row in primary_rows:
+        secondary_rows = []
+        link_value = row.get(link_column) if link_column else None
+        if link_column and secondary_tables and link_value not in (None, ""):
+            for sec_table in secondary_tables:
+                try:
+                    sec_row = fetch_secondary_row(
+                        cursor, sec_table, link_column, link_value,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed looking up secondary table '%s' for %s=%r - "
+                        "continuing without it.",
+                        sec_table, link_column, link_value,
+                    )
+                    sec_row = None
+                if sec_row is None:
+                    logger.warning(
+                        "No row in secondary table '%s' for %s=%r.",
+                        sec_table, link_column, link_value,
+                    )
+                secondary_rows.append(sec_row)
+        enriched.append(merge_secondary_into_primary(row, secondary_rows))
+    return enriched
 
 
 def run_cycle():
     state = load_state()
     last_ids = state.setdefault("last_id", {})
     id_column = CONFIG.get("id_column", "ID")
-    table_names = get_table_names()
+    primary_table = get_primary_table()
+    secondary_tables = get_secondary_tables()
+    link_column = get_link_column()
 
-    table_rows = {}
-    total_rows = 0
-    for table_name in table_names:
-        rows = fetch_new_rows(table_name, last_ids.get(table_name, 0))
-        table_rows[table_name] = rows
-        total_rows += len(rows)
-
-    if total_rows == 0:
-        logger.info("No new rows since checkpoints %s.", last_ids)
+    if secondary_tables and not link_column:
+        logger.error(
+            "secondary_tables %s are configured but 'link_column' is empty "
+            "in config.json - cannot match secondary rows. Skipping cycle.",
+            secondary_tables,
+        )
         return
 
+    last_id = last_ids.get(primary_table, 0)
+
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        primary_rows = fetch_new_primary_rows(cursor, primary_table, last_id)
+        if not primary_rows:
+            logger.info("No new rows in '%s' since ID %s.", primary_table, last_id)
+            return
+        records = enrich_primary_rows(
+            cursor, primary_rows, secondary_tables, link_column,
+        )
+    finally:
+        conn.close()
+
+    total_rows = len(records)
     batch_size = CONFIG.get("batch_size", 250)
-    rounds = build_rounds(table_rows, batch_size)
     logger.info(
-        "Found %d new row(s) across %d table(s). Sending to Odoo in %d batch(es)...",
-        total_rows, len(table_names), len(rounds),
+        "Found %d new row(s) in '%s' (enriched from %s). Sending to Odoo in "
+        "batches of %d...",
+        total_rows, primary_table, secondary_tables or "no secondary tables",
+        batch_size,
     )
 
     sent_count = 0
-    for round_chunks in rounds:
-        payload = {
-            table: {"id_column": id_column, "records": rows}
-            for table, rows in round_chunks.items()
-        }
+    for batch in chunked(records, batch_size):
+        payload = {primary_table: {"id_column": id_column, "records": batch}}
         try:
             result = push_batch_to_odoo(payload)
         except Exception:
@@ -386,15 +455,14 @@ def run_cycle():
             )
             return
 
-        for table, rows in round_chunks.items():
-            last_ids[table] = max(row[id_column] for row in rows)
+        batch_last_id = max(row[id_column] for row in batch)
+        last_ids[primary_table] = batch_last_id
         save_state({"last_id": last_ids})
 
-        sent_count += sum(len(rows) for rows in round_chunks.values())
-        table_summary = ", ".join(f"{t}={last_ids[t]}" for t in round_chunks)
+        sent_count += len(batch)
         logger.info(
-            "Batch OK - %d/%d rows sent so far this cycle. Checkpoints now: %s.",
-            sent_count, total_rows, table_summary,
+            "Batch OK - %d/%d rows sent so far this cycle. Checkpoint '%s' now at %s.",
+            sent_count, total_rows, primary_table, batch_last_id,
         )
 
     logger.info("Cycle complete - all %d row(s) processed.", total_rows)
@@ -403,7 +471,11 @@ def run_cycle():
 def main():
     interval = CONFIG.get("poll_interval_seconds", 60)
     logger.info("Sync agent started. Polling every %s seconds.", interval)
-    logger.info("Watching table(s) %s in %s", get_table_names(), CONFIG.get("access_db_path"))
+    logger.info(
+        "Primary table '%s', secondary %s, linked by '%s' in %s",
+        get_primary_table(), get_secondary_tables() or "(none)",
+        get_link_column() or "(none)", CONFIG.get("access_db_path"),
+    )
     while RUNNING:
         try:
             run_cycle()

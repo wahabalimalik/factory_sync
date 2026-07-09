@@ -1,7 +1,9 @@
 {
   "access_db_path": "C:\\FactoryData\\pro.accdb",
   "access_db_password": "2214",
-  "table_names": ["batchorder"],
+  "primary_table": "full_data",
+  "secondary_tables": ["agg1"],
+  "link_column": "Order_no",
   "id_column": "ID",
 
   "date_column": "Date_1",
