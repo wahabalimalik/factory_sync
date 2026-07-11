@@ -24,11 +24,16 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Build the standalone exe
+      - name: Build the console exe (shows a window - handy for testing)
         run: pyinstaller --onefile --name sync_agent --console sync_agent.py
 
-      - name: Upload the exe so you can download it
+      - name: Build the background exe (no window - keeps running unattended)
+        run: pyinstaller --onefile --name sync_agent_background --noconsole sync_agent.py
+
+      - name: Upload the exes so you can download them
         uses: actions/upload-artifact@v4
         with:
           name: sync_agent-exe
-          path: dist/sync_agent.exe
+          path: |
+            dist/sync_agent.exe
+            dist/sync_agent_background.exe

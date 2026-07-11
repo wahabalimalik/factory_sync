@@ -59,11 +59,16 @@ def emergency_log(message):
 
 
 def fail_loudly(context, exc_text):
-    """Print the error, save it to disk, and keep the window open so
-    it can actually be read before the console closes."""
+    """Save the error to disk and, if a console is attached, print it and
+    keep the window open so it can be read. In a background (no-console)
+    build there is no stdin/stdout, so those steps are skipped - the error
+    still lands in startup_error.log."""
     full_message = "%s\n%s" % (context, exc_text)
     emergency_log(full_message)
-    print(full_message)
+    try:
+        print(full_message)
+    except Exception:
+        pass
     try:
         input("\nSomething went wrong - see startup_error.log. Press Enter to close...")
     except Exception:
@@ -153,9 +158,13 @@ try:
     file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
     logger.addHandler(file_handler)
 
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
-    logger.addHandler(console_handler)
+    # Only attach a console handler when a real console stream exists.
+    # In a background (no-console) build sys.stdout/stderr are None, and a
+    # StreamHandler would then fail on every log call.
+    if sys.stdout is not None:
+        console_handler = logging.StreamHandler()
+        console_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(console_handler)
 except Exception:
     fail_loudly("STARTUP FAILED while setting up logging (check folder write permissions):",
                 traceback.format_exc())
