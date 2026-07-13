@@ -232,8 +232,11 @@ def load_state():
             # checkpoint under the primary table so it doesn't get resent.
             primary_table = get_primary_table()
             state["last_id"] = {primary_table: state["last_id"]} if primary_table else {}
+        # Track the endtime of each primary table's last synced row so we
+        # can detect in-place changes to a still-in-progress last row.
+        state.setdefault("last_endtime", {})
         return state
-    return {"last_id": {}}
+    return {"last_id": {}, "last_endtime": {}}
 
 
 def save_state(state):
@@ -299,6 +302,16 @@ def fetch_new_primary_rows(cursor, table_name, last_id):
     )
     cursor.execute(query, *params)
     return _rows_from_cursor(cursor)
+
+
+def fetch_row_by_id(cursor, table_name, id_column, row_id):
+    """Re-read a single primary row by its ID, regardless of the
+    start_date cutoff. Used to re-check the last synced row for a changed
+    endtime. Returns the row dict or None if it no longer exists."""
+    query = f"SELECT TOP 1 * FROM [{table_name}] WHERE [{id_column}] = ?"
+    cursor.execute(query, row_id)
+    rows = _rows_from_cursor(cursor)
+    return rows[0] if rows else None
 
 
 def fetch_secondary_row(cursor, table_name, link_column, link_value):
@@ -404,10 +417,83 @@ def enrich_primary_rows(cursor, primary_rows, secondary_tables, link_column):
     return enriched
 
 
+def _push_records(primary_table, id_column, records):
+    """Push a list of enriched records to Odoo under the primary table
+    key. Returns True only on a confirmed-OK response (already logged on
+    failure)."""
+    payload = {primary_table: {"id_column": id_column, "records": records}}
+    try:
+        result = push_batch_to_odoo(payload)
+    except Exception:
+        logger.exception("Failed to push %d record(s) to Odoo.", len(records))
+        return False
+    if result.get("status") != "ok":
+        logger.error(
+            "Odoo response did not confirm success (response: %s).", result,
+        )
+        return False
+    return True
+
+
+def _revalidate_last_row(cursor, primary_table, id_column, endtime_column,
+                         secondary_tables, link_column, last_id,
+                         stored_endtime, last_ids, last_endtimes):
+    """Re-read the previously-synced last row and, if its endtime changed,
+    push it to Odoo as an update. Runs before processing new rows so a
+    still-in-progress last row gets finalised even when a newer row
+    appears in the same cycle. Returns True to continue the cycle, False
+    to abort (so a failed update is retried next cycle before the
+    checkpoint moves on)."""
+    if not last_id:
+        return True
+
+    last_row = fetch_row_by_id(cursor, primary_table, id_column, last_id)
+    if last_row is None:
+        logger.warning(
+            "Last synced row ID %s no longer exists in '%s' - skipping "
+            "revalidation.", last_id, primary_table,
+        )
+        return True
+
+    if endtime_column and endtime_column not in last_row:
+        logger.warning(
+            "endtime column '%s' not found in table '%s' - cannot detect "
+            "changes to the last row.", endtime_column, primary_table,
+        )
+        return True
+
+    current_endtime = last_row.get(endtime_column) if endtime_column else None
+    # Full datetime (isoformat) comparison, so a same-date/different-time
+    # change is still detected.
+    if current_endtime == stored_endtime:
+        return True
+
+    logger.info(
+        "Last row ID %s endtime changed (%r -> %r) - updating in Odoo.",
+        last_id, stored_endtime, current_endtime,
+    )
+    enriched = enrich_primary_rows(
+        cursor, [last_row], secondary_tables, link_column,
+    )
+    if not _push_records(primary_table, id_column, enriched):
+        logger.error(
+            "Update of last row ID %s failed - will retry next cycle.",
+            last_id,
+        )
+        return False
+
+    last_endtimes[primary_table] = current_endtime
+    save_state({"last_id": last_ids, "last_endtime": last_endtimes})
+    logger.info("Last row ID %s updated in Odoo.", last_id)
+    return True
+
+
 def run_cycle():
     state = load_state()
     last_ids = state.setdefault("last_id", {})
+    last_endtimes = state.setdefault("last_endtime", {})
     id_column = CONFIG.get("id_column", "ID")
+    endtime_column = str(CONFIG.get("endtime_column", "endtime_1") or "").strip()
     primary_table = get_primary_table()
     secondary_tables = get_secondary_tables()
     link_column = get_link_column()
@@ -421,10 +507,21 @@ def run_cycle():
         return
 
     last_id = last_ids.get(primary_table, 0)
+    stored_endtime = last_endtimes.get(primary_table)
 
     conn = get_connection()
     try:
         cursor = conn.cursor()
+
+        # Step 1: re-validate the previously-synced last row (endtime).
+        if not _revalidate_last_row(
+            cursor, primary_table, id_column, endtime_column,
+            secondary_tables, link_column, last_id, stored_endtime,
+            last_ids, last_endtimes,
+        ):
+            return
+
+        # Step 2: fetch genuinely new rows (ID beyond the checkpoint).
         primary_rows = fetch_new_primary_rows(cursor, primary_table, last_id)
         if not primary_rows:
             logger.info("No new rows in '%s' since ID %s.", primary_table, last_id)
@@ -446,32 +543,28 @@ def run_cycle():
 
     sent_count = 0
     for batch in chunked(records, batch_size):
-        payload = {primary_table: {"id_column": id_column, "records": batch}}
-        try:
-            result = push_batch_to_odoo(payload)
-        except Exception:
-            logger.exception(
-                "Failed to push a batch to Odoo after %d row(s) sent successfully "
-                "this cycle - stopping here, will retry the remaining rows next cycle.",
-                sent_count,
-            )
-            return
-
-        if result.get("status") != "ok":
+        if not _push_records(primary_table, id_column, batch):
             logger.error(
-                "Odoo response did not confirm success for a batch (response: %s) - "
-                "stopping here, will retry the remaining rows next cycle.", result,
+                "Stopping after %d row(s) sent this cycle - will retry the "
+                "remaining rows next cycle.", sent_count,
             )
             return
 
-        batch_last_id = max(row[id_column] for row in batch)
-        last_ids[primary_table] = batch_last_id
-        save_state({"last_id": last_ids})
+        # Rows are ordered by ID ascending, so the last row in the batch
+        # carries the highest ID and the endtime to watch next.
+        batch_last_row = batch[-1]
+        last_ids[primary_table] = batch_last_row[id_column]
+        last_endtimes[primary_table] = (
+            batch_last_row.get(endtime_column) if endtime_column else None
+        )
+        save_state({"last_id": last_ids, "last_endtime": last_endtimes})
 
         sent_count += len(batch)
         logger.info(
-            "Batch OK - %d/%d rows sent so far this cycle. Checkpoint '%s' now at %s.",
-            sent_count, total_rows, primary_table, batch_last_id,
+            "Batch OK - %d/%d rows sent so far this cycle. Checkpoint '%s' now "
+            "at ID %s (endtime %r).",
+            sent_count, total_rows, primary_table,
+            last_ids[primary_table], last_endtimes[primary_table],
         )
 
     logger.info("Cycle complete - all %d row(s) processed.", total_rows)
