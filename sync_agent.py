@@ -314,15 +314,58 @@ def fetch_row_by_id(cursor, table_name, id_column, row_id):
     return rows[0] if rows else None
 
 
+# Per-cycle cache for secondary objects that must be read by a full scan
+# instead of a parameterized lookup - e.g. Access saved queries (which
+# behave like views) that reject a "TOP 1 ... WHERE ... = ?" form. Maps
+# object name -> { link_value: row }. Cleared at the start of each cycle.
+_SECONDARY_SCAN_CACHE = {}
+
+
+def _build_secondary_index(cursor, table_name, link_column):
+    """Read an entire secondary table/query once and index it by the link
+    column (first row wins, matching the TOP 1 semantics). Used as a
+    fallback for Access saved queries that don't support parameterized
+    direct lookups."""
+    cursor.execute(f"SELECT * FROM [{table_name}]")
+    index = {}
+    for row in _rows_from_cursor(cursor):
+        key = row.get(link_column)
+        if key not in index:
+            index[key] = row
+    return index
+
+
 def fetch_secondary_row(cursor, table_name, link_column, link_value):
     """Return the single secondary row whose link column matches the
     primary row's value, or None if there is no match. The start_date
     cutoff is intentionally NOT applied - secondary rows are joined
-    purely by the link column."""
+    purely by the link column.
+
+    The secondary object may be a real table OR an Access saved query
+    (which the driver exposes like a view). A direct parameterized lookup
+    is tried first (fast, and identical to the original behaviour for real
+    tables); if that object rejects it - as some saved queries do - we
+    fall back to scanning the object once per cycle and matching the link
+    value in memory."""
+    # Already switched to scan mode for this object this cycle.
+    if table_name in _SECONDARY_SCAN_CACHE:
+        return _SECONDARY_SCAN_CACHE[table_name].get(link_value)
+
     query = f"SELECT TOP 1 * FROM [{table_name}] WHERE [{link_column}] = ?"
-    cursor.execute(query, link_value)
-    rows = _rows_from_cursor(cursor)
-    return rows[0] if rows else None
+    try:
+        cursor.execute(query, link_value)
+        rows = _rows_from_cursor(cursor)
+        return rows[0] if rows else None
+    except Exception:
+        logger.warning(
+            "Direct lookup on secondary '%s' failed (likely an Access query "
+            "rather than a table) - falling back to a full scan indexed by "
+            "'%s' for this cycle.",
+            table_name, link_column, exc_info=True,
+        )
+        index = _build_secondary_index(cursor, table_name, link_column)
+        _SECONDARY_SCAN_CACHE[table_name] = index
+        return index.get(link_value)
 
 
 def merge_secondary_into_primary(primary_row, secondary_rows):
@@ -489,6 +532,9 @@ def _revalidate_last_row(cursor, primary_table, id_column, endtime_column,
 
 
 def run_cycle():
+    # Fresh scan cache each cycle so secondary-query data is re-read.
+    _SECONDARY_SCAN_CACHE.clear()
+
     state = load_state()
     last_ids = state.setdefault("last_id", {})
     last_endtimes = state.setdefault("last_endtime", {})
