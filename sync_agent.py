@@ -314,15 +314,133 @@ def fetch_row_by_id(cursor, table_name, id_column, row_id):
     return rows[0] if rows else None
 
 
+# Per-cycle cache for secondary objects that must be read by a full scan
+# instead of a parameterized lookup - e.g. Access saved queries (which
+# behave like views) that reject a "TOP 1 ... WHERE ... = ?" form. Maps
+# object name -> { link_value: row }. Cleared at the start of each cycle.
+_SECONDARY_SCAN_CACHE = {}
+# Secondary objects that failed to read this cycle (e.g. Access "too many
+# fields" on SELECT *). Logged once, then skipped for remaining rows.
+_SECONDARY_UNAVAILABLE = set()
+
+
+def get_secondary_columns(table_name):
+    """Optional explicit column list for a secondary table/query.
+
+    Access saved queries with very wide output can exceed the ODBC driver's
+    column limit on SELECT *. Listing only the columns you need avoids
+    the "Too many fields defined" error, e.g. in config.json:
+
+        "secondary_columns": {
+            "agg": ["Order_no", "finish_qty", "setqty_1"]
+        }
+    """
+    raw = CONFIG.get("secondary_columns")
+    if not isinstance(raw, dict):
+        return None
+    cols = raw.get(table_name)
+    if not cols:
+        return None
+    if isinstance(cols, str):
+        cols = [cols]
+    return [str(c).strip() for c in cols if str(c).strip()] or None
+
+
+def _secondary_select_list(table_name, link_column):
+    """Build the SELECT column list for a secondary object."""
+    cols = get_secondary_columns(table_name)
+    if not cols:
+        return "*"
+    seen = set()
+    ordered = []
+    if link_column:
+        ordered.append(link_column)
+        seen.add(link_column)
+    for col in cols:
+        if col not in seen:
+            ordered.append(col)
+            seen.add(col)
+    return ", ".join(f"[{col}]" for col in ordered)
+
+
+def _build_secondary_index(cursor, table_name, link_column):
+    """Read an entire secondary table/query once and index it by the link
+    column (first row wins, matching the TOP 1 semantics). Used as a
+    fallback for Access saved queries that don't support parameterized
+    direct lookups."""
+    select_list = _secondary_select_list(table_name, link_column)
+    cursor.execute(f"SELECT {select_list} FROM [{table_name}]")
+    index = {}
+    for row in _rows_from_cursor(cursor):
+        key = row.get(link_column)
+        if key not in index:
+            index[key] = row
+    return index
+
+
+def _mark_secondary_unavailable(table_name, reason, exc=None):
+    """Remember that this secondary object cannot be read this cycle."""
+    if table_name in _SECONDARY_UNAVAILABLE:
+        return
+    _SECONDARY_UNAVAILABLE.add(table_name)
+    _SECONDARY_SCAN_CACHE[table_name] = {}
+    if exc is not None:
+        logger.error(
+            "Secondary '%s' unavailable for this cycle (%s). "
+            "Rows will sync without it. If this is an Access query with "
+            "many columns, add a 'secondary_columns' list in config.json "
+            "with only the fields you need.",
+            table_name, reason, exc_info=exc,
+        )
+    else:
+        logger.error(
+            "Secondary '%s' unavailable for this cycle (%s). "
+            "Rows will sync without it.",
+            table_name, reason,
+        )
+
+
 def fetch_secondary_row(cursor, table_name, link_column, link_value):
     """Return the single secondary row whose link column matches the
     primary row's value, or None if there is no match. The start_date
     cutoff is intentionally NOT applied - secondary rows are joined
-    purely by the link column."""
-    query = f"SELECT TOP 1 * FROM [{table_name}] WHERE [{link_column}] = ?"
-    cursor.execute(query, link_value)
-    rows = _rows_from_cursor(cursor)
-    return rows[0] if rows else None
+    purely by the link column.
+
+    The secondary object may be a real table OR an Access saved query
+    (which the driver exposes like a view). A direct parameterized lookup
+    is tried first (fast, and identical to the original behaviour for real
+    tables); if that object rejects it - as some saved queries do - we
+    fall back to scanning the object once per cycle and matching the link
+    value in memory."""
+    if table_name in _SECONDARY_UNAVAILABLE:
+        return None
+
+    # Already switched to scan mode for this object this cycle.
+    if table_name in _SECONDARY_SCAN_CACHE:
+        return _SECONDARY_SCAN_CACHE[table_name].get(link_value)
+
+    select_list = _secondary_select_list(table_name, link_column)
+    query = (
+        f"SELECT TOP 1 {select_list} FROM [{table_name}] "
+        f"WHERE [{link_column}] = ?"
+    )
+    try:
+        cursor.execute(query, link_value)
+        rows = _rows_from_cursor(cursor)
+        return rows[0] if rows else None
+    except Exception as direct_err:
+        logger.warning(
+            "Direct lookup on secondary '%s' failed - falling back to a "
+            "full scan indexed by '%s' for this cycle.",
+            table_name, link_column,
+        )
+        try:
+            index = _build_secondary_index(cursor, table_name, link_column)
+            _SECONDARY_SCAN_CACHE[table_name] = index
+            return index.get(link_value)
+        except Exception as scan_err:
+            _mark_secondary_unavailable(table_name, str(scan_err), scan_err)
+            return None
 
 
 def merge_secondary_into_primary(primary_row, secondary_rows):
@@ -396,20 +514,15 @@ def enrich_primary_rows(cursor, primary_rows, secondary_tables, link_column):
         link_value = row.get(link_column) if link_column else None
         if link_column and secondary_tables and link_value not in (None, ""):
             for sec_table in secondary_tables:
-                try:
-                    sec_row = fetch_secondary_row(
-                        cursor, sec_table, link_column, link_value,
-                    )
-                except Exception:
-                    logger.exception(
-                        "Failed looking up secondary table '%s' for %s=%r - "
-                        "continuing without it.",
-                        sec_table, link_column, link_value,
-                    )
-                    sec_row = None
-                if sec_row is None:
+                sec_row = fetch_secondary_row(
+                    cursor, sec_table, link_column, link_value,
+                )
+                if (
+                    sec_row is None
+                    and sec_table not in _SECONDARY_UNAVAILABLE
+                ):
                     logger.warning(
-                        "No row in secondary table '%s' for %s=%r.",
+                        "No row in secondary '%s' for %s=%r.",
                         sec_table, link_column, link_value,
                     )
                 secondary_rows.append(sec_row)
@@ -489,6 +602,10 @@ def _revalidate_last_row(cursor, primary_table, id_column, endtime_column,
 
 
 def run_cycle():
+    # Fresh scan cache each cycle so secondary-query data is re-read.
+    _SECONDARY_SCAN_CACHE.clear()
+    _SECONDARY_UNAVAILABLE.clear()
+
     state = load_state()
     last_ids = state.setdefault("last_id", {})
     last_endtimes = state.setdefault("last_endtime", {})
