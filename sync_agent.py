@@ -220,6 +220,43 @@ def get_link_column():
     return str(CONFIG.get("link_column", "") or "").strip()
 
 
+def get_sync_mode():
+    """How rows are sent to Odoo.
+
+    immediate (default, dry station):
+        Push each new primary row as soon as its ID passes the checkpoint.
+        Re-check endtime_1 on the last pushed row for updates.
+
+    ready_gate (wet station):
+        Hold rows in a pending queue until batch_status (or another
+        configured column) reaches the required value AND the secondary
+        query/table has a matching row. Never pushes half-finished batches.
+    """
+    mode = str(CONFIG.get("sync_mode", "immediate") or "immediate").strip().lower()
+    if mode not in ("immediate", "ready_gate"):
+        raise ValueError(
+            'config.json "sync_mode" must be "immediate" or "ready_gate", got %r'
+            % mode
+        )
+    return mode
+
+
+def _normalize_link_key(value):
+    """Normalize Order_no (etc.) so 36542, 36542.0 and "36542" match."""
+    if value is None:
+        return None
+    if isinstance(value, float) and value == int(value):
+        return str(int(value))
+    return str(value).strip()
+
+
+def _status_matches(row, column, required_value):
+    if not column:
+        return True
+    actual = str(row.get(column) or "").strip()
+    return actual.lower() == str(required_value or "").strip().lower()
+
+
 # ---------------------------------------------------------------------------
 # State (remembers the last synced row so we never resend old data)
 # ---------------------------------------------------------------------------
@@ -235,8 +272,19 @@ def load_state():
         # Track the endtime of each primary table's last synced row so we
         # can detect in-place changes to a still-in-progress last row.
         state.setdefault("last_endtime", {})
+        # ready_gate mode: rows seen but not yet pushed, keyed by primary
+        # table then row ID string -> ISO first_seen timestamp.
+        state.setdefault("pending", {})
+        state.setdefault("skipped", {})
+        state.setdefault("last_scanned_id", {})
         return state
-    return {"last_id": {}, "last_endtime": {}}
+    return {
+        "last_id": {},
+        "last_endtime": {},
+        "pending": {},
+        "skipped": {},
+        "last_scanned_id": {},
+    }
 
 
 def save_state(state):
@@ -372,8 +420,8 @@ def _build_secondary_index(cursor, table_name, link_column):
     cursor.execute(f"SELECT {select_list} FROM [{table_name}]")
     index = {}
     for row in _rows_from_cursor(cursor):
-        key = row.get(link_column)
-        if key not in index:
+        key = _normalize_link_key(row.get(link_column))
+        if key is not None and key not in index:
             index[key] = row
     return index
 
@@ -417,7 +465,9 @@ def fetch_secondary_row(cursor, table_name, link_column, link_value):
 
     # Already switched to scan mode for this object this cycle.
     if table_name in _SECONDARY_SCAN_CACHE:
-        return _SECONDARY_SCAN_CACHE[table_name].get(link_value)
+        return _SECONDARY_SCAN_CACHE[table_name].get(
+            _normalize_link_key(link_value),
+        )
 
     select_list = _secondary_select_list(table_name, link_column)
     query = (
@@ -427,20 +477,32 @@ def fetch_secondary_row(cursor, table_name, link_column, link_value):
     try:
         cursor.execute(query, link_value)
         rows = _rows_from_cursor(cursor)
-        return rows[0] if rows else None
-    except Exception as direct_err:
+        if rows:
+            return rows[0]
+    except Exception:
         logger.warning(
             "Direct lookup on secondary '%s' failed - falling back to a "
             "full scan indexed by '%s' for this cycle.",
             table_name, link_column,
         )
-        try:
-            index = _build_secondary_index(cursor, table_name, link_column)
-            _SECONDARY_SCAN_CACHE[table_name] = index
-            return index.get(link_value)
-        except Exception as scan_err:
-            _mark_secondary_unavailable(table_name, str(scan_err), scan_err)
-            return None
+    else:
+        logger.debug(
+            "Direct lookup on secondary '%s' returned no row for %s=%r - "
+            "trying full scan for this cycle.",
+            table_name, link_column, link_value,
+        )
+
+    if table_name in _SECONDARY_SCAN_CACHE:
+        return _SECONDARY_SCAN_CACHE[table_name].get(
+            _normalize_link_key(link_value),
+        )
+    try:
+        index = _build_secondary_index(cursor, table_name, link_column)
+        _SECONDARY_SCAN_CACHE[table_name] = index
+        return index.get(_normalize_link_key(link_value))
+    except Exception as scan_err:
+        _mark_secondary_unavailable(table_name, str(scan_err), scan_err)
+        return None
 
 
 def merge_secondary_into_primary(primary_row, secondary_rows):
@@ -504,29 +566,50 @@ def chunked(items, size):
         yield items[i:i + size]
 
 
-def enrich_primary_rows(cursor, primary_rows, secondary_tables, link_column):
-    """For each primary row, look up the matching row in every secondary
-    table (by link_column) and flat-merge it in. Returns a new list of
-    enriched rows."""
-    enriched = []
-    for row in primary_rows:
-        secondary_rows = []
-        link_value = row.get(link_column) if link_column else None
-        if link_column and secondary_tables and link_value not in (None, ""):
-            for sec_table in secondary_tables:
-                sec_row = fetch_secondary_row(
-                    cursor, sec_table, link_column, link_value,
-                )
+def try_enrich_row(cursor, primary_row, secondary_tables, link_column,
+                   log_secondary_miss=True):
+    """Merge secondary rows into a primary row.
+
+    Returns (merged_row, all_secondary_matched) where all_secondary_matched
+    is True only when every configured secondary table returned a row."""
+    secondary_rows = []
+    link_value = primary_row.get(link_column) if link_column else None
+    all_matched = True
+
+    if link_column and secondary_tables and link_value not in (None, ""):
+        for sec_table in secondary_tables:
+            sec_row = fetch_secondary_row(
+                cursor, sec_table, link_column, link_value,
+            )
+            if sec_row is None:
+                all_matched = False
                 if (
-                    sec_row is None
+                    log_secondary_miss
                     and sec_table not in _SECONDARY_UNAVAILABLE
                 ):
                     logger.warning(
                         "No row in secondary '%s' for %s=%r.",
                         sec_table, link_column, link_value,
                     )
-                secondary_rows.append(sec_row)
-        enriched.append(merge_secondary_into_primary(row, secondary_rows))
+            secondary_rows.append(sec_row)
+    elif secondary_tables:
+        all_matched = False
+
+    merged = merge_secondary_into_primary(primary_row, secondary_rows)
+    return merged, all_matched
+
+
+def enrich_primary_rows(cursor, primary_rows, secondary_tables, link_column):
+    """For each primary row, look up the matching row in every secondary
+    table (by link_column) and flat-merge it in. Returns a new list of
+    enriched rows."""
+    enriched = []
+    for row in primary_rows:
+        merged, _matched = try_enrich_row(
+            cursor, row, secondary_tables, link_column,
+            log_secondary_miss=True,
+        )
+        enriched.append(merged)
     return enriched
 
 
@@ -601,7 +684,203 @@ def _revalidate_last_row(cursor, primary_table, id_column, endtime_column,
     return True
 
 
+def run_cycle_ready_gate():
+    """Wet-station cycle: only push when batch_status (etc.) is Finished
+    AND the secondary query has a matching row. Rows stay pending until
+    ready; abandoned rows can be skipped after skip_pending_after_days."""
+    _SECONDARY_SCAN_CACHE.clear()
+    _SECONDARY_UNAVAILABLE.clear()
+
+    state = load_state()
+    last_ids = state.setdefault("last_id", {})
+    last_scanned_map = state.setdefault("last_scanned_id", {})
+    pending_map = state.setdefault("pending", {})
+    skipped_map = state.setdefault("skipped", {})
+
+    id_column = CONFIG.get("id_column", "ID")
+    primary_table = get_primary_table()
+    secondary_tables = get_secondary_tables()
+    link_column = get_link_column()
+
+    status_column = str(
+        CONFIG.get("require_status_column", "batch_status") or ""
+    ).strip()
+    status_value = str(
+        CONFIG.get("require_status_value", "Finished") or "Finished"
+    ).strip()
+    require_secondary = bool(CONFIG.get("require_secondary_match", True))
+    skip_after_days = int(CONFIG.get("skip_pending_after_days", 0) or 0)
+
+    if secondary_tables and not link_column:
+        logger.error(
+            "secondary_tables %s are configured but 'link_column' is empty "
+            "in config.json - cannot match secondary rows. Skipping cycle.",
+            secondary_tables,
+        )
+        return
+
+    if not status_column:
+        logger.error(
+            'ready_gate mode requires "require_status_column" in config.json.'
+        )
+        return
+
+    last_scanned = last_scanned_map.get(primary_table, 0)
+    pending = dict(pending_map.get(primary_table, {}))
+    skipped = {str(x) for x in skipped_map.get(primary_table, [])}
+    now = datetime.now()
+
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+
+        new_rows = fetch_new_primary_rows(cursor, primary_table, last_scanned)
+        if new_rows:
+            last_scanned = max(r[id_column] for r in new_rows)
+
+        rows_by_id = {}
+        for row in new_rows:
+            rid_str = str(row[id_column])
+            if rid_str in skipped:
+                continue
+            rows_by_id[row[id_column]] = row
+            pending.setdefault(rid_str, now.isoformat())
+
+        for rid_str in list(pending.keys()):
+            if rid_str in skipped:
+                continue
+            rid = int(rid_str)
+            if rid in rows_by_id:
+                continue
+            row = fetch_row_by_id(cursor, primary_table, id_column, rid)
+            if row is None:
+                pending.pop(rid_str, None)
+                logger.warning(
+                    "Pending row ID %s no longer exists in '%s' - removed.",
+                    rid, primary_table,
+                )
+                continue
+            rows_by_id[rid] = row
+
+        ready_records = []
+        ready_ids = []
+
+        for rid in sorted(rows_by_id.keys()):
+            row = rows_by_id[rid]
+            rid_str = str(rid)
+
+            if rid_str in skipped:
+                continue
+
+            if not _status_matches(row, status_column, status_value):
+                if skip_after_days > 0 and rid_str in pending:
+                    try:
+                        first_seen = datetime.fromisoformat(pending[rid_str])
+                    except (ValueError, TypeError):
+                        first_seen = now
+                    age_days = (now - first_seen).days
+                    if age_days >= skip_after_days:
+                        skipped.add(rid_str)
+                        pending.pop(rid_str, None)
+                        logger.info(
+                            "Skipping ID %s (%s=%r) - never reached '%s' "
+                            "after %d day(s).",
+                            rid, status_column, row.get(status_column),
+                            status_value, age_days,
+                        )
+                continue
+
+            merged, all_matched = try_enrich_row(
+                cursor, row, secondary_tables, link_column,
+                log_secondary_miss=False,
+            )
+            if require_secondary and not all_matched:
+                logger.debug(
+                    "ID %s is '%s' but secondary data not ready yet - pending.",
+                    rid, status_value,
+                )
+                continue
+
+            ready_records.append(merged)
+            ready_ids.append(rid_str)
+            logger.info(
+                "ID %s ready (%s='%s', secondary matched) - queued for Odoo.",
+                rid, status_column, status_value,
+            )
+
+    finally:
+        conn.close()
+
+    # Persist scan progress and pending/skipped even if nothing to push.
+    last_scanned_map[primary_table] = last_scanned
+    pending_map[primary_table] = pending
+    skipped_map[primary_table] = sorted(skipped, key=int)
+    save_state({
+        "last_id": last_ids,
+        "last_scanned_id": last_scanned_map,
+        "pending": pending_map,
+        "skipped": skipped_map,
+        "last_endtime": state.get("last_endtime", {}),
+    })
+
+    if not ready_records:
+        pending_count = len(pending_map.get(primary_table, {}))
+        logger.info(
+            "ready_gate: no rows ready to push (%d pending, %d skipped). "
+            "Scanned through ID %s.",
+            pending_count, len(skipped_map.get(primary_table, [])),
+            last_scanned,
+        )
+        return
+
+    batch_size = CONFIG.get("batch_size", 250)
+    logger.info(
+        "ready_gate: pushing %d ready row(s) from '%s' in batches of %d...",
+        len(ready_records), primary_table, batch_size,
+    )
+
+    sent_count = 0
+    for batch in chunked(ready_records, batch_size):
+        if not _push_records(primary_table, id_column, batch):
+            logger.error(
+                "Stopping after %d ready row(s) sent - will retry next cycle.",
+                sent_count,
+            )
+            return
+
+        for rec in batch:
+            rid_str = str(rec[id_column])
+            pending.pop(rid_str, None)
+            last_ids[primary_table] = max(
+                last_ids.get(primary_table, 0), rec[id_column],
+            )
+
+        pending_map[primary_table] = pending
+        save_state({
+            "last_id": last_ids,
+            "last_scanned_id": last_scanned_map,
+            "pending": pending_map,
+            "skipped": skipped_map,
+            "last_endtime": state.get("last_endtime", {}),
+        })
+
+        sent_count += len(batch)
+        logger.info(
+            "ready_gate batch OK - %d/%d row(s) sent. Checkpoint at ID %s.",
+            sent_count, len(ready_records), last_ids.get(primary_table),
+        )
+
+    logger.info(
+        "ready_gate cycle complete - %d row(s) pushed, %d still pending.",
+        sent_count, len(pending_map.get(primary_table, {})),
+    )
+
+
 def run_cycle():
+    if get_sync_mode() == "ready_gate":
+        return run_cycle_ready_gate()
+
+    # --- immediate mode (dry station) ---
     # Fresh scan cache each cycle so secondary-query data is re-read.
     _SECONDARY_SCAN_CACHE.clear()
     _SECONDARY_UNAVAILABLE.clear()
@@ -691,8 +970,9 @@ def main():
     interval = CONFIG.get("poll_interval_seconds", 60)
     logger.info("Sync agent started. Polling every %s seconds.", interval)
     logger.info(
-        "Primary table '%s', secondary %s, linked by '%s' in %s",
-        get_primary_table(), get_secondary_tables() or "(none)",
+        "Mode '%s' | primary '%s', secondary %s, linked by '%s' in %s",
+        get_sync_mode(), get_primary_table(),
+        get_secondary_tables() or "(none)",
         get_link_column() or "(none)", CONFIG.get("access_db_path"),
     )
     while RUNNING:
